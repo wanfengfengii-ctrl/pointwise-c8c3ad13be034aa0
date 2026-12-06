@@ -5,9 +5,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, urlsplit
 
 from air import cuts as air_cuts, ledger, receipts as air_receipts
-from air.advance import advance_air
+from air.advance import PendingTick, advance_air
 from air.cuts import LocalCutLink
-from air.feed import read_feed
+from air.credits import SCHEMA as credit_schema, bind_frame_credit, frame_credit_state
+from air.desk_link import resolve_desk_base_url
+from air.feed import public_entry, public_event, read_feed
 from buffer import clock, queue
 from edit import orders, receipts as cut_receipts
 from edit.cut import submit_cut
@@ -17,7 +19,7 @@ from source import frames, program
 from source.ingest import ingest_frame
 from source.preview import preview_source
 from source.ranges import parse_source_range
-from source.storage import ServiceError, Workspace, identifier
+from source.storage import ServiceError, Workspace, identifier, integer
 
 
 ROUTES = {
@@ -30,6 +32,8 @@ ROUTES = {
     ('GET', '/feed'): ('feed', ('program_id', 'first')),
     ('POST', '/close'): ('close', ('program_id', 'close_id')),
     ('GET', '/replay_get'): ('replay_get', ('replay_id',)),
+    ('GET', '/credit_frame'): ('credit_frame', ('program_id', 'source_sequence')),
+    ('POST', '/credit_bind'): ('credit_bind', ('program_id', 'source_sequence', 'credit', 'change_id')),
 }
 MAX_BODY = 65536
 
@@ -38,8 +42,20 @@ def initialize_workspace(directory):
     workspace = Workspace(directory)
     workspace.initialize((program.SCHEMA, frames.SCHEMA, clock.SCHEMA, queue.SCHEMA,
                           ledger.SCHEMA, air_receipts.SCHEMA, air_cuts.SCHEMA,
-                          orders.SCHEMA, cut_receipts.SCHEMA, catalog.SCHEMA, close.SCHEMA))
+                          orders.SCHEMA, cut_receipts.SCHEMA, catalog.SCHEMA, close.SCHEMA,
+                          credit_schema))
+    _migrate_credit_columns(workspace)
     return workspace
+
+
+def _migrate_credit_columns(workspace):
+    """Add credit columns to air_events databases created before the feature."""
+    with workspace.transaction(write=True) as db:
+        columns = {row['name'] for row in db.execute('PRAGMA table_info(air_events)')}
+        if 'credit' not in columns:
+            db.execute('ALTER TABLE air_events ADD COLUMN credit TEXT')
+        if 'change_id' not in columns:
+            db.execute('ALTER TABLE air_events ADD COLUMN change_id TEXT')
 
 
 def _query_integer(value, name):
@@ -76,18 +92,45 @@ class RadioAPI:
         return reconcile_cut(self.workspace, self.cut_link, program_id, cut_id).payload()
 
     def tick(self, program_id, delivery_id):
-        return asdict(advance_air(self.workspace, program_id, delivery_id))
+        receipt = advance_air(self.workspace, program_id, delivery_id)
+        payload = asdict(receipt)
+        if payload.get('event') is not None:
+            payload['event'] = public_event(receipt.event)
+        return payload
 
     def feed(self, program_id, first):
         with self.workspace.transaction() as db:
-            return {'entries': [asdict(entry) for entry in read_feed(db, program_id, _query_integer(first, 'first'))]}
+            return {'entries': [public_entry(entry)
+                               for entry in read_feed(db, program_id, _query_integer(first, 'first'))]}
 
     def close(self, program_id, close_id):
         return close.close_program(self.workspace, program_id, close_id)
 
     def replay_get(self, replay_id):
         with self.workspace.transaction() as db:
-            return asdict(catalog.get_replay(db, replay_id))
+            manifest = catalog.get_replay(db, replay_id)
+            return {'replay_id': manifest.replay_id, 'program_id': manifest.program_id,
+                    'entries': [public_entry(entry) for entry in manifest.entries]}
+
+    def credit_frame(self, program_id, source_sequence):
+        sequence = _query_integer(source_sequence, 'source_sequence')
+        with self.workspace.transaction() as db:
+            state = frame_credit_state(db, program_id, sequence)
+        if state is None:
+            raise ServiceError(404, 'missing_frame', 'source frame does not exist')
+        return state
+
+    def credit_bind(self, program_id, source_sequence, credit, change_id):
+        sequence = integer(source_sequence, 'source_sequence', minimum=1)
+        if change_id is not None:
+            identifier(change_id, 'change_id')
+        with self.workspace.transaction(write=True) as db:
+            program.get_program(db, program_id)
+            if db.execute('SELECT 1 FROM source_frames WHERE program_id = ? AND source_sequence = ?',
+                          (program_id, sequence)).fetchone() is None:
+                raise ServiceError(404, 'missing_frame', 'source frame does not exist')
+            bound = bind_frame_credit(db, program_id, sequence, credit, change_id)
+        return asdict(bound)
 
 
 class RadioRequestHandler(BaseHTTPRequestHandler):
@@ -148,6 +191,10 @@ class RadioRequestHandler(BaseHTTPRequestHandler):
         try:
             reply = self._dispatch(method)
             status = 200
+        except PendingTick as pending:
+            status = 202
+            reply = {'status': 'pending', 'program_id': pending.program_id,
+                     'delivery_id': pending.delivery_id}
         except ServiceError as error:
             status = error.status
             reply = {'error': error.code, 'message': str(error)}
@@ -174,10 +221,11 @@ class RadioHTTPServer(ThreadingHTTPServer):
         super().__init__(('127.0.0.1', port), RadioRequestHandler)
 
 
-def create_server(directory, port=0, *, cut_link=None):
+def create_server(directory, port=0, *, cut_link=None, desk_base_url=None):
     workspace = initialize_workspace(directory)
     if cut_link is None:
         cut_link = LocalCutLink(workspace)
+    workspace.desk_base_url = desk_base_url or resolve_desk_base_url(directory)
     return RadioHTTPServer(port, RadioAPI(workspace, cut_link))
 
 

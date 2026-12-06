@@ -1,6 +1,5 @@
 import argparse
 import json
-import sqlite3
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 
+from desk.service import create_desk_server
 from source.service import RadioRequestHandler, create_server
 
 
@@ -29,29 +29,12 @@ class RadioHandler(Health, RadioRequestHandler):
     pass
 
 
-class DeskHandler(Health, BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path == "/health":
-            return super().do_GET()
-        self.send_error(404)
-
-    def do_POST(self):
-        self.send_error(404)
-
-
-def open_service(role, directory, port):
+def open_service(role, directory, port, *, radio_url=None, desk_url=None):
     if role == "radio":
-        server = create_server(directory, port)
+        server = create_server(directory, port, desk_base_url=desk_url)
         server.RequestHandlerClass = RadioHandler
         return server
-    workspace = Path(directory)
-    workspace.mkdir(parents=True, exist_ok=True)
-    database = workspace / "desk.sqlite3"
-    with closing(sqlite3.connect(database)) as db:
-        db.execute("PRAGMA user_version").fetchone()
-    server = ThreadingHTTPServer((HOST, port), DeskHandler)
-    server.database = database
-    return server
+    return create_desk_server(directory, port, radio_url=radio_url)
 
 
 @contextmanager
@@ -160,13 +143,21 @@ def main(argv=None):
     parser.add_argument("--host", default=HOST, choices=(HOST,))
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--workspace", default=".radio")
+    parser.add_argument("--radio-url", default=None,
+                        help="desk only: radio base URL (default env RADIO_BASE_URL or :8080)")
+    parser.add_argument("--desk-url", default=None,
+                        help="radio only: credit desk base URL (default env DESK_BASE_URL or :8081)")
     args = parser.parse_args(argv)
     if not 0 <= args.port <= 65535:
         parser.error("port must be from 0 to 65535")
     if args.role == "check-link":
         check_link()
         return 0
-    with open_service(args.role, args.workspace, args.port) as server:
+    if args.role == "radio":
+        server = open_service("radio", args.workspace, args.port, desk_url=args.desk_url)
+    else:
+        server = open_service("desk", args.workspace, args.port, radio_url=args.radio_url)
+    with server:
         print(f"Listening on {HOST}:{server.server_port}", flush=True)
         try:
             server.serve_forever()

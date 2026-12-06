@@ -32,6 +32,22 @@ POST 参数放在 JSON 对象中，GET 参数放在查询字符串中。ID 由 1
 
 节目拍从 0 开始。未封存的节目首次预约一个投递号时推进一拍，按该计划拍判断是否到期。实际首次履行依照已有实播、实际生效的删段及延时计算重新选帧。旧投递在封存后仍可复领，封存后的新投递得到空结果且时钟不再推进。投递号绑定首次使用它的节目，删段号按节目区分，一个节目使用一个收场号。收场登记后可继续既有删段及投递，待办期间也可逐拍处理剩余录音。新删段须在收场登记前受理。已经收录但从未实播的内容不会进入回听。
 
+## 署名席与更正（CREDITS.md）
+
+署名席是独立进程、独立 SQLite 库（`desk.sqlite3`），经环回 HTTP 与电台往来；请求与状态契约以 `CREDITS.md` 为准。
+
+```sh
+python3 -B radio_lab.py radio --workspace .radio/live --port 8080
+python3 -B radio_lab.py desk  --workspace .radio/desk --port 8081
+python3 -B radio_lab.py check-link
+python3 -B -m unittest discover -s tests
+```
+
+署名席默认连接 `http://127.0.0.1:8080`，电台默认向 `http://127.0.0.1:8081` 回报“资格已领妥”；两端均可用环境变量 `RADIO_BASE_URL` / `DESK_BASE_URL` 或各自工作目录下的 `radio.url` / `desk.url`（首行写基址）覆盖，也可在测试中替换 `DeskAPI.radio` 与 `Workspace.desk_base_url`。
+
+`POST /credits` 以节目为登记身份（同参返原登记，换帧或改初始署名 409，查询暂不可核实返 202）；`POST /credit_changes` 一节目只受理一张更正单（成功 `changed`、待核 `pending` 202、旧名已出声 `already_played` 409 并附原 `/tick` 首执、确认省略 `omitted` 409 且 `receipt: null`，同号同参续办或复领原终局，异参或另立更正单 409）。试点帧实播时，`/tick` 的 `event`、`/feed` 与 `/replay_get` 的条目附带实际 `credit` 与所据 `change_id`（初始署名首播时 `change_id` 为 `null`）；普通条目和旧回听保持原字段。电台对“已预约但未提交结果”的在前投递保持排队门：同一节目后到的抢播 `/tick` 返 202 `pending`，原投递同参续办。
+
+
 错误响应形如 `{"error": "missing_frame", "message": "source range contains a missing frame"}`。参数、范围、听众位置错误为 400。节目、缺帧、未知删段或回听号为 404。同号异参、源序冲突或关闭后受理新入带、新删段为 409。无可播帧、待核和待办是正常业务响应。
 
 ## 一天的值班样例

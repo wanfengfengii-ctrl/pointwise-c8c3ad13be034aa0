@@ -11,6 +11,8 @@ CREATE TABLE IF NOT EXISTS air_events (
     delivery_id TEXT NOT NULL UNIQUE REFERENCES deliveries(delivery_id),
     planned_tick INTEGER NOT NULL,
     sample TEXT NOT NULL,
+    credit TEXT,
+    change_id TEXT,
     PRIMARY KEY (program_id, listen_sequence),
     UNIQUE (program_id, source_sequence),
     FOREIGN KEY (program_id, source_sequence) REFERENCES source_frames(program_id, source_sequence)
@@ -26,6 +28,8 @@ class AirEvent:
     delivery_id: str
     planned_tick: int
     sample: str
+    credit: str | None = None
+    change_id: str | None = None
 
 
 def next_listen_sequence(db, program_id):
@@ -36,13 +40,13 @@ def next_listen_sequence(db, program_id):
     return last + 1
 
 
-def append_air_event(db, delivery, frame: SourceFrame):
+def append_air_event(db, delivery, frame: SourceFrame, credit=None, change_id=None):
     if frame.program_id != delivery.program_id:
         raise ValueError('source frame belongs to a different program')
     sequence = next_listen_sequence(db, frame.program_id)
     values = (frame.program_id, sequence, frame.source_sequence, delivery.delivery_id,
-              delivery.planned_tick, frame.sample)
-    db.execute('INSERT INTO air_events VALUES (?, ?, ?, ?, ?, ?)', values)
+              delivery.planned_tick, frame.sample, credit, change_id)
+    db.execute('INSERT INTO air_events VALUES (?, ?, ?, ?, ?, ?, ?, ?)', values)
     return AirEvent(*values)
 
 
